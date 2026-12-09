@@ -43,6 +43,16 @@ def init():
  with db(True) as c:
   c.execute('CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, name TEXT NOT NULL, created TEXT NOT NULL)')
   c.execute('''CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY,event TEXT NOT NULL REFERENCES events(id), no TEXT NOT NULL, dept TEXT NOT NULL,name TEXT NOT NULL,desk TEXT NOT NULL,page TEXT NOT NULL, token TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT '', proxy TEXT NOT NULL DEFAULT '', signed INTEGER NOT NULL DEFAULT 0, paid INTEGER NOT NULL DEFAULT 0, badge INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 0, updated TEXT NOT NULL DEFAULT '', UNIQUE(event,no))''')
+  # Add attendance fields without replacing existing tables, event IDs or QR tokens.
+  if DSN:
+   columns={r['column_name'] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='people'")}
+  else:
+   columns={r['name'] for r in c.execute('PRAGMA table_info(people)')}
+  migrate='checked_in_at' not in columns
+  if migrate:c.execute("ALTER TABLE people ADD COLUMN checked_in_at TEXT NOT NULL DEFAULT ''")
+  if 'checkin_method' not in columns:c.execute("ALTER TABLE people ADD COLUMN checkin_method TEXT NOT NULL DEFAULT ''")
+  if migrate:
+   c.execute("UPDATE people SET checked_in_at=CASE WHEN updated='' THEN ? ELSE updated END,checkin_method=CASE WHEN method='' THEN '수기' ELSE method END WHERE signed=1",(now(),))
   c.execute('CREATE TABLE IF NOT EXISTS scans (event TEXT NOT NULL, desk TEXT NOT NULL, no TEXT NOT NULL, seq TEXT NOT NULL, PRIMARY KEY(event,desk))')
   c.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY,role TEXT NOT NULL,expires BIGINT NOT NULL)')
   if not c.execute('SELECT id FROM events LIMIT 1').fetchone():
@@ -51,7 +61,7 @@ def init():
     add(c,e,str(n).zfill(3),d,p,'01' if n<=2 else '02','1')
 def add(c,e,no,dept,name,desk,page):
  c.execute('INSERT INTO people(id,event,no,dept,name,desk,page,token) VALUES (?,?,?,?,?,?,?,?)',(secrets.token_hex(16),e,no,dept,name,desk,page,'KOSCA-'+secrets.token_hex(16).upper()))
-def public(p):return {k:p[k] for k in ('no','dept','name','desk','page','kind','proxy','signed','paid','badge','method','note','version','updated')}
+def public(p):return {k:p[k] for k in ('no','dept','name','desk','page','checked_in_at','checkin_method')}
 def state(e):
  with db() as c:return [public(p) for p in c.execute('SELECT * FROM people WHERE event=? ORDER BY no',(e,))]
 def qr(token):
@@ -70,8 +80,20 @@ def decode(raw):
 
 def publish(c,e,p,desk):
  seq=str(time.time_ns())+'-'+secrets.token_hex(4)
- for d in {desk,'all',p['desk']}:
+ for d in sorted({desk,'all',p['desk']}):
   c.execute('INSERT INTO scans VALUES (?,?,?,?) ON CONFLICT(event,desk) DO UPDATE SET no=excluded.no,seq=excluded.seq',(e,d,p['no'],seq))
+ return seq
+
+def checkin(c,e,p,method,desk):
+ # Caller holds a row lock (Postgres) or an immediate write transaction (SQLite).
+ # Preserve the original check-in time and method even on repeated scans.
+ duplicate=bool(p['checked_in_at'])
+ if not duplicate:
+  c.execute("UPDATE people SET checked_in_at=?,checkin_method=? WHERE event=? AND no=? AND checked_in_at=''",(now(),method,e,p['no']))
+  p=c.execute('SELECT * FROM people WHERE event=? AND no=?',(e,p['no'])).fetchone()
+ seq=publish(c,e,p,desk)
+ return {'no':p['no'],'person':public(p),'duplicate':duplicate,'seq':seq}
+
 def safe_xlsx(ws,heads,rows):
  ws.append(heads)
  for vals in rows:
@@ -90,7 +112,7 @@ def workbook(e,actual=False,issue=False,base=''):
   safe_xlsx(ws,['연번','상호·소속','대표자명','서명대','서명부 쪽','QR 식별번호','개인 QR 확인 링크'],[[p['no'],p['dept'],p['name'],p['desk'],p['page'],p['token'],base+'/card/'+p['token'] if CARDS else '참석자 링크 비활성화'] for p in people])
  else:
   ws.title='실제 참석자' if actual else '전체 관리대장'
-  safe_xlsx(ws,['연번','상호·소속','대표자명','서명대','서명부 쪽','등록방식','참석 구분','실제 참석자','서명 확인','수당 지급','명찰 배부','최종 수정(KST)','비고'],[[p['no'],p['dept'],p['name'],p['desk'],p['page'],p['method'],p['kind'],p['proxy'] if p['kind']=='대리' else p['name'] if p['kind']=='본인' else '', '완료' if p['signed'] else '미확인','지급' if p['paid'] else '미지급','배부' if p['badge'] else '미배부',p['updated'],p['note']] for p in state(e) if not actual or p['signed']])
+  safe_xlsx(ws,['연번','상호·소속','대표자명','서명대','출석 여부','등록방식','최초 출석 등록시간(KST)'],[[p['no'],p['dept'],p['name'],p['desk'],'출석' if p['checked_in_at'] else '미등록',p['checkin_method'],p['checked_in_at'].replace('T',' ',1)] for p in state(e) if not actual or p['checked_in_at']])
  f=io.BytesIO();wb.save(f);return f.getvalue()
 
 def import_rows(raw):
@@ -183,13 +205,15 @@ class Handler(BaseHTTPRequestHandler):
   if not role:return self.send(401,{'error':'직원 로그인이 필요합니다.'})
   if path=='/api/events':
    with db() as c:events=[dict(p) for p in c.execute('SELECT * FROM events ORDER BY created DESC')]
-   return self.send(200,{'events':events,'role':role,'cards':CARDS})
+   return self.send(200,{'events':events,'role':role,'cards':CARDS,'ui_version':3})
   e=self.event()
   if path=='/api/state':return self.send(200,state(e))
   if path=='/api/latest':
    d=self.query().get('desk',['all'])[0]
-   with db() as c:p=c.execute('SELECT no,seq FROM scans WHERE event=? AND desk=?',(e,d)).fetchone()
-   return self.send(200,dict(p) if p else {})
+   with db() as c:
+    p=c.execute('SELECT no,seq FROM scans WHERE event=? AND desk=?',(e,d)).fetchone()
+    person=c.execute('SELECT * FROM people WHERE event=? AND no=?',(e,p['no'])).fetchone() if p else None
+   return self.send(200,{'no':p['no'],'seq':p['seq'],'person':public(person)} if p and person else {})
   if path in ('/api/export','/api/issue','/api/qrzip'):
    if role!='admin':return self.send(403,{'error':'관리자 권한이 필요합니다.'})
    if path=='/api/qrzip':
@@ -245,22 +269,16 @@ class Handler(BaseHTTPRequestHandler):
     data=json.loads(self.getbody(4096));token=str(data.get('token','')).strip().upper();desk=str(data.get('desk','all'))
    if desk!='all' and not re.fullmatch(r'\d{2,3}',desk):desk='all'
    with db(True) as c:
-    p=c.execute('SELECT * FROM people WHERE event=? AND token=?',(e,token)).fetchone()
-    if p:publish(c,e,p,desk)
-   return self.send(200,{'no':p['no']}) if p else self.send(422,{'error':'이 회의에서 발급한 QR이 아니거나 인식하지 못했습니다. QR 전체를 선명하게 담아 다시 시도하세요.'})
-  if path=='/api/save':
-   d=json.loads(self.getbody(16384));no=str(d.get('no',''));kind=d.get('kind');proxy=str(d.get('proxy','')).strip();note=str(d.get('note','')).strip();method=d.get('method')
-   if kind not in ('본인','대리') or method not in ('QR','수기') or (kind=='대리' and not proxy) or len(proxy)>100 or len(note)>300:raise ValueError('참석 구분 및 입력 내용을 확인하세요.')
-   signed,paid,badge=[int(d.get(k) is True) for k in ('signed','paid','badge')]
-   if paid and not signed:raise ValueError('서명 확인 후 수당 지급을 기록하세요.')
+    p=c.execute('SELECT * FROM people WHERE event=? AND token=?'+(' FOR UPDATE' if DSN else ''),(e,token)).fetchone()
+    result=checkin(c,e,p,'QR',desk) if p else None
+   return self.send(200,result) if result else self.send(422,{'error':'이 회의에서 발급한 QR이 아니거나 인식하지 못했습니다. QR 전체를 선명하게 담아 다시 시도하세요.'})
+  if path=='/api/checkin':
+   data=json.loads(self.getbody(4096));no=str(data.get('no',''))
    with db(True) as c:
     p=c.execute('SELECT * FROM people WHERE event=? AND no=?'+(' FOR UPDATE' if DSN else ''),(e,no)).fetchone()
-    if not p:return self.send(404,{'error':'참석자를 찾을 수 없습니다.'})
-    if d.get('desk')!=p['desk']:return self.send(409,{'error':'지정 서명대를 선택한 후 접수하세요.'})
-    if d.get('version')!=p['version']:return self.send(409,{'error':'다른 기기에서 변경되었습니다. 최신 지급 여부를 확인하세요.'})
-    if p['paid'] and (not paid or kind!=p['kind'] or (kind=='대리' and proxy!=p['proxy'])):return self.send(409,{'error':'수당 지급 완료 기록은 임의로 변경할 수 없습니다. 관리자 확인이 필요합니다.'})
-    c.execute('UPDATE people SET kind=?,proxy=?,signed=?,paid=?,badge=?,method=?,note=?,version=?,updated=? WHERE event=? AND no=?',(kind,proxy if kind=='대리' else '',signed,paid,badge,p['method'] or method,note,p['version']+1,now(),e,no))
-   return self.send(200,{'ok':True})
+    result=checkin(c,e,p,'수기','all') if p else None
+   return self.send(200,result) if result else self.send(404,{'error':'참석자를 찾을 수 없습니다.'})
+  if path=='/api/save':return self.send(410,{'error':'이전 접수 기능입니다. 홈페이지를 새로고침해 주세요.'})
   return self.send(404,{'error':'기능을 찾을 수 없습니다.'})
 if __name__=='__main__':
  init();cv2.setNumThreads(1);port=int(os.environ.get('PORT','10000'));print(f'QR web listening on {port}',flush=True);ThreadingHTTPServer(('0.0.0.0',port),Handler).serve_forever()
